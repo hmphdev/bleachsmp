@@ -1,0 +1,82 @@
+name: Hollow reliquaries | Blender studio
+on:
+  push:
+    branches: [art/hollow-reliquaries]
+    paths: ['art/reliquaries/**', '.github/workflows/hollow-reliquaries.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hollow-studio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sculpt:
+    name: Studio / ${{ matrix.specimen }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        specimen: [gillian, adjuchas, vasto]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install headless studio
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg libxrender1 libxi6 libxfixes3 libxkbcommon0 libsm6 libxxf86vm1 libgl1
+          curl -fLsS --retry 3 -o "$RUNNER_TEMP/blender.tar.xz" https://download.blender.org/release/Blender4.3/blender-4.3.2-linux-x64.tar.xz
+          echo "4da1c956673c0485e63054e563ee69198cc8f80d8157dd7592dffc8a6a5592e6  $RUNNER_TEMP/blender.tar.xz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blender"
+          tar -xf "$RUNNER_TEMP/blender.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/blender"
+          echo "$RUNNER_TEMP/blender" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blender/blender" --version
+      - name: Model, export and photograph in Cycles CPU
+        env:
+          SPECIMEN: ${{ matrix.specimen }}
+          HOLLOW_RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          test "$HOLLOW_RUNNER_ENV" = github-hosted
+          blender --background --factory-startup --python-exit-code 1 --python art/reliquaries/studio.py -- "$SPECIMEN" "out/$SPECIMEN" > "${RUNNER_TEMP}/blender.log" 2>&1 || { tail -100 "${RUNNER_TEMP}/blender.log"; exit 1; }
+          tail -15 "${RUNNER_TEMP}/blender.log"
+      - name: Reopen and verify editable Blender project on the runner
+        env:
+          SPECIMEN: ${{ matrix.specimen }}
+        run: |
+          blender -b "out/$SPECIMEN/$SPECIMEN.blend" --python-exit-code 1 --python-expr 'import bpy; s = bpy.context.scene; assert s.camera and s.get("Specimen") and len([o for o in s.objects if o.type == "MESH"]) >= 20; assert not [i for i in bpy.data.images if i.source == "FILE" and i.filepath and not i.packed_file]'
+      - name: Encode seamless rotating study
+        working-directory: out/${{ matrix.specimen }}
+        env:
+          SPECIMEN: ${{ matrix.specimen }}
+        run: |
+          ffmpeg -v error -y -framerate 12 -i 'frames/%03d.png' -frames:v 48 -c:v libx264 -preset slow -crf 18 -pix_fmt yuv420p -movflags +faststart "$SPECIMEN-orbit.mp4"
+          test "$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$SPECIMEN-orbit.mp4")" = 48
+          rm -r frames
+      - name: Archive model, portraits and turntable
+        uses: actions/upload-artifact@v4
+        with:
+          name: specimen-${{ matrix.specimen }}
+          path: out/${{ matrix.specimen }}/
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    name: Assemble edition
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: sculpt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: specimen-*
+          path: edition
+      - run: |
+          sudo apt-get -qq update
+          sudo apt-get -y -qq install --no-install-recommends python3-pil fonts-dejavu-core
+          /usr/bin/python3 art/reliquaries/catalog.py edition
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Hollow-Reliquaries
+          path: edition/
+          if-no-files-found: error
+          retention-days: 30
